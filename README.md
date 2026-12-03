@@ -1,12 +1,6 @@
-# Transfer / Purchase Requisition
+# Transfer / Purchase Requisition (Vercel)
 
-เว็บฟอร์ม Transfer / Purchase Requisition (Makro) — Import Item List (ราคาจาก Selling Price), กรอกรายการ, พิมพ์หน้า-หลัง A4
-
-## ใช้งาน
-- เปิด `index.html` ในเบราว์เซอร์ (ต้องต่ออินเทอร์เน็ตครั้งแรกเพื่อโหลดตัวอ่าน Excel)
-- กด "เลือกไฟล์ Item List" แล้วเลือก Book2.xlsx
-- พิมพ์รหัส/ชื่อสินค้า → Enter → ใส่จำนวน → Enter
-
-## หมายเหตุ
-ระบบออกเลขที่อัตโนมัติและสมุดคุมใช้ฐานข้อมูลกลางของ Claude Artifact
-เมื่อโฮสต์บน GitHub Pages ส่วนนี้จะไม่ทำงาน (ปุ่มออกเลขที่จะแจ้งว่าไม่เชื่อมระบบกลาง)
+- `index.html` หน้าเว็บ (ฟอร์ม + สมุดคุม + พิมพ์หน้า-หลัง)
+- `api/req.js` ออกเลขที่ / บันทึก / สมุดคุม เก็บใน Vercel Blob
+- ต้องต่อ Blob store กับโปรเจกต์ (ได้ตัวแปร BLOB_READ_WRITE_TOKEN) ก่อนใช้ออกเลขที่
+- แก้เลขล่าสุดของแต่ละเดือนที่ `FLOOR` ใน api/req.js
