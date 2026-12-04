@@ -1,26 +1,41 @@
-import { put, list } from '@vercel/blob';
+// ออกเลขที่ / บันทึก / สมุดคุม — เก็บใน Redis (Upstash) ที่ต่อกับโปรเจกต์ Vercel
+// ต้องมีตัวแปร KV_REST_API_URL และ KV_REST_API_TOKEN (Vercel ใส่ให้เมื่อต่อ Redis กับโปรเจกต์)
 
-// เลขล่าสุดที่ใช้ไปแล้วในสมุดคุมกระดาษ (ตามรูป: 10261220) — แก้ได้ รูปแบบ "สาขา-ปีเดือน": เลขล่าสุด
+// เลขล่าสุดที่ใช้ไปแล้วในสมุดคุมกระดาษ รูปแบบ "สาขา-ปีเดือน": เลขล่าสุด (ใช้ตอนเริ่มนับเดือนนั้นเท่านั้น)
 const FLOOR = { '10-2612': 20 };
 
+const URL_ = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
+const TOKEN = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
 const pad = (n) => String(n).padStart(2, '0');
-const opt = { access: 'public', addRandomSuffix: false, contentType: 'application/json', cacheControlMaxAge: 60 };
 
-async function listAll(prefix) {
-  let cursor, out = [];
-  do { const r = await list({ prefix, cursor, limit: 1000 }); out.push(...r.blobs); cursor = r.cursor; } while (cursor);
-  return out;
+async function redis(cmds) {
+  if (!URL_ || !TOKEN) throw new Error('ยังไม่ได้ต่อ Redis กับโปรเจกต์ (ไม่มี KV_REST_API_URL / KV_REST_API_TOKEN)');
+  const r = await fetch(URL_ + '/pipeline', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + TOKEN, 'Content-Type': 'application/json' },
+    body: JSON.stringify(cmds),
+  });
+  if (!r.ok) throw new Error('redis http ' + r.status);
+  const j = await r.json();
+  const bad = j.find((x) => x.error);
+  if (bad) throw new Error(bad.error);
+  return j.map((x) => x.result);
+}
+
+async function saveDoc(doc) {
+  await redis([['SET', 'req:' + doc.no, JSON.stringify(doc)], ['ZADD', 'reqidx', Number(doc.no), doc.no]]);
 }
 
 export default async function handler(req, res) {
   res.setHeader('Cache-Control', 'no-store');
   const a = req.query.a;
   try {
-    if (a === 'ping') return res.json({ ok: true });
+    if (a === 'ping') return res.json({ ok: true, redis: Boolean(URL_ && TOKEN) });
     if (a === 'log') {
-      const bl = (await listAll('req/')).sort((x, y) => y.pathname.localeCompare(x.pathname)).slice(0, 300);
-      const docs = await Promise.all(bl.map((b) => fetch(b.url + '?t=' + Date.now()).then((r) => r.json()).catch(() => null)));
-      return res.json({ docs: docs.filter(Boolean) });
+      const [ids] = await redis([['ZREVRANGE', 'reqidx', 0, 299]]);
+      if (!ids.length) return res.json({ docs: [] });
+      const [vals] = await redis([['MGET', ...ids.map((i) => 'req:' + i)]]);
+      return res.json({ docs: vals.filter(Boolean).map((v) => JSON.parse(v)) });
     }
     if (req.method !== 'POST') return res.status(405).json({ error: 'POST only' });
     const b = typeof req.body === 'string' ? JSON.parse(req.body) : req.body || {};
@@ -28,23 +43,16 @@ export default async function handler(req, res) {
     if (a === 'issue') {
       const store = String(b.store || ''), d = String(b.date || '');
       if (!/^\d{1,3}$/.test(store) || !/^\d{4}-\d{2}-\d{2}$/.test(d)) return res.status(400).json({ error: 'bad store/date' });
-      const yy = d.slice(2, 4), mm = d.slice(5, 7), base = store + yy + mm;
-      const existing = (await listAll('req/' + base)).map((x) => Number(x.pathname.slice(4 + base.length).replace('.json', ''))).filter(Number.isFinite);
-      let n = Math.max(FLOOR[`${store}-${yy}${mm}`] || 0, ...existing, 0) + 1;
-      for (let i = 0; i < 50; i++, n++) {
-        const no = base + pad(n);
-        try {
-          await put(`req/${no}.json`, JSON.stringify({ ...b, no, status: 'active', created: Date.now(), updated: Date.now() }), { ...opt, allowOverwrite: false });
-          return res.json({ no });
-        } catch (e) {
-          if (!/already exists/i.test(String(e.message))) throw e;   // เลขนี้มีคนใช้แล้ว → ลองเลขถัดไป
-        }
-      }
-      return res.status(503).json({ error: 'busy' });
+      const yy = d.slice(2, 4), mm = d.slice(5, 7), base = store + yy + mm, key = 'seq:' + base;
+      // SET NX ตั้งเลขเริ่มต้นครั้งแรกของเดือน แล้ว INCR (atomic — หลายคนกดพร้อมกันก็ไม่ซ้ำ)
+      const out = await redis([['SET', key, FLOOR[`${store}-${yy}${mm}`] || 0, 'NX'], ['INCR', key]]);
+      const no = base + pad(out[1]);
+      await saveDoc({ ...b, no, status: 'active', created: Date.now(), updated: Date.now() });
+      return res.json({ no });
     }
     if (a === 'save') {
       if (!/^\d{6,12}$/.test(String(b.no))) return res.status(400).json({ error: 'bad no' });
-      await put(`req/${b.no}.json`, JSON.stringify({ ...b, updated: Date.now() }), { ...opt, allowOverwrite: true });
+      await saveDoc({ ...b, updated: Date.now() });
       return res.json({ ok: true });
     }
     return res.status(404).json({ error: 'unknown action' });
