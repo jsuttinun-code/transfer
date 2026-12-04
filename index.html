@@ -137,7 +137,11 @@ const $=id=>document.getElementById(id);
 const S={h:{no:"",store:"10",dept:"SOS",pur:""},lines:[],master:{},uom:"Units",pick:null,hl:0};
 const KEY="trf_req_v1";
 try{const o=JSON.parse(localStorage.getItem(KEY)||"null");if(o){S.h=o.h||S.h;S.lines=o.lines||[];S.master=o.master||{};S.code=o.code||""}}catch(e){}
-let save=()=>{try{localStorage.setItem(KEY,JSON.stringify({h:S.h,lines:S.lines,master:S.master,code:$("code").value}))}catch(e){}};
+const idb=()=>new Promise((ok,no)=>{const r=indexedDB.open("trf",1);r.onupgradeneeded=()=>r.result.createObjectStore("k");r.onsuccess=()=>ok(r.result);r.onerror=()=>no()});
+async function mset(m){try{(await idb()).transaction("k","readwrite").objectStore("k").put(m,"master")}catch(e){}}
+async function mget(){try{const d=await idb();return await new Promise(ok=>{const q=d.transaction("k").objectStore("k").get("master");q.onsuccess=()=>ok(q.result);q.onerror=()=>ok(null)})}catch(e){return null}}
+mget().then(m=>{if(m&&!Object.keys(S.master).length){S.master=m;status()}});
+let save=()=>{try{localStorage.setItem(KEY,JSON.stringify({h:S.h,lines:S.lines,code:$("code").value}))}catch(e){}};
 const f2=n=>Number(n).toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2});
 const f3=n=>Number(n).toLocaleString("en-US",{minimumFractionDigits:3,maximumFractionDigits:3});
 const amt=l=>Math.round(l.price*l.qty*4)/4;
@@ -161,7 +165,7 @@ $("file").onchange=async e=>{
   const m={};
   for(let i=hi+1;i<rows.length;i++){const r=rows[i],k=String(r[iI]).trim();if(!k)continue;
    m[k]={d:String(r[iD]).trim(),p:Number(r[iP])||0}}
-  S.master=m;save();status();
+  S.master=m;mset(m);save();status();if(API){try{await shareUp(m);status()}catch(err){$("impSt").innerHTML='<span class="tag no">บันทึกให้ทุกเครื่องไม่สำเร็จ</span> '+esc(err.message)}}
  }catch(err){$("impSt").innerHTML=`<span class="tag no">Import ไม่สำเร็จ</span> ${esc(err.message)}`}
  e.target.value="";
 };
@@ -240,35 +244,61 @@ $("print").onclick=()=>{if(!S.lines.length&&!confirm("ยังไม่มี�
 /* ===== ระบบเลขที่ + สมุดคุม (shared db) ===== */
 let DB=null,API=false,busy=false,tm=null;
 async function loadLog(){try{const r=await fetch("/api/req?a=log");LG=(await r.json()).docs||[];drawLog()}catch(e){}}
-async function issueApi(){$("issue").disabled=true;try{const r=await fetch("/api/req?a=issue",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(payload())});const j=await r.json();if(!r.ok)throw 0;S.h.no=j.no;S.h.st="active";save();lock();$("dbmsg").innerHTML="";render(true);loadLog();return true}catch(e){$("dbmsg").innerHTML='<div class="msg">ออกเลขที่ไม่สำเร็จ ลองใหม่อีกครั้ง</div>';return false}finally{$("issue").disabled=false}}
+async function issueApi(){$("issue").disabled=true;try{const r=await fetch("/api/req?a=issue",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(payload())});const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);S.h.no=j.no;S.h.st="active";save();lock();$("dbmsg").innerHTML="";render(true);loadLog();return true}catch(e){$("dbmsg").innerHTML='<div class="msg">ออกเลขที่ไม่สำเร็จ<br><small>รายละเอียด: '+esc(String((e&&e.message)||e))+'</small></div>';return false}finally{$("issue").disabled=false}}
+/* รายการสินค้าใช้ร่วมกันทุกเครื่อง (เก็บใน Redis) */
+const gz=async t=>new Uint8Array(await new Response(new Blob([t]).stream().pipeThrough(new CompressionStream("gzip"))).arrayBuffer());
+const gunzip=async u=>await new Response(new Blob([u]).stream().pipeThrough(new DecompressionStream("gzip"))).text();
+const b64=u=>{let s="";for(let i=0;i<u.length;i+=0x8000)s+=String.fromCharCode.apply(null,u.subarray(i,i+0x8000));return btoa(s)};
+const unb64=b=>Uint8Array.from(atob(b),c=>c.charCodeAt(0));
+async function mver(v){try{const d=await idb();if(v===undefined)return await new Promise(ok=>{const q=d.transaction("k").objectStore("k").get("mver");q.onsuccess=()=>ok(q.result);q.onerror=()=>ok(null)});d.transaction("k","readwrite").objectStore("k").put(v,"mver")}catch(e){return null}}
+async function shareUp(m){
+ const ks=Object.keys(m),txt=ks.map(k=>k+"\t"+m[k].p+"\t"+String(m[k].d).replace(/[\t\r\n]+/g," ")).join("\n");
+ const b=b64(await gz(txt)),CH=450000,n=Math.ceil(b.length/CH),v=Date.now();
+ for(let i=0;i<n;i++){$("impSt").textContent="กำลังบันทึกให้ทุกเครื่อง "+(i+1)+"/"+n;
+  const r=await fetch("/api/req?a=iput",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({v,i,n,count:ks.length,d:b.slice(i*CH,(i+1)*CH)})});if(!r.ok)throw new Error("อัปโหลดไม่สำเร็จ ("+r.status+")")}
+ await mver(v)}
+async function shareDown(){
+ const meta=await(await fetch("/api/req?a=imeta")).json();
+ if(!meta.v){if(mcount())await shareUp(S.master);return}
+ if(meta.v===await mver())return;
+ let b="";for(let i=0;i<meta.n;i++){$("impSt").textContent="กำลังโหลดรายการสินค้า "+(i+1)+"/"+meta.n;b+=(await(await fetch("/api/req?a=iget&v="+meta.v+"&i="+i)).json()).d}
+ const m={};for(const l of(await gunzip(unb64(b))).split("\n")){const a=l.split("\t");if(a[0])m[a[0]]={p:Number(a[1])||0,d:a.slice(2).join("\t")}}
+ S.master=m;mset(m);await mver(meta.v)}
 function noDb(){const local=typeof claude==="undefined"||location.protocol==="file:";
 $("dbmsg").innerHTML='<div class="msg">'+(local?'ออกเลขที่อัตโนมัติไม่ได้ เพราะเปิดจากไฟล์ในเครื่องหรือเว็บอื่น — เปิดผ่านลิงก์ claude.ai เพื่อใช้ระบบกลาง ตอนนี้พิมพ์เลขที่เองในช่อง "เลขที่" ได้':'เชื่อมระบบกลางไม่ได้ — ตรวจว่าล็อกอิน claude.ai แล้ว และเจ้าของลิงก์ให้สิทธิ์ Contributor ขึ้นไป ตอนนี้พิมพ์เลขที่เองในช่อง "เลขที่" ได้')+'</div>';
 const h=$("hNo");h.readOnly=false;h.placeholder="พิมพ์เลขที่เอง";h.oninput=()=>{S.h.no=h.value;_save();render(true)}}
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+const T=(p,ms=8000)=>Promise.race([Promise.resolve(p),new Promise((_,j)=>setTimeout(()=>j(new Error("หมดเวลา ระบบกลางไม่ตอบ")),ms))]);
 const payload=()=>({no:S.h.no,date:S.h.date,store:S.h.store,dept:S.h.dept,purpose:S.h.pur,requester:S.h.req||"",lines:S.lines,total:S.lines.reduce((a,l)=>a+amt(l),0),status:S.h.st||"active",updated:Date.now()});
 function qsave(){if(!(DB||API)||!S.h.no)return;clearTimeout(tm);tm=setTimeout(async()=>{try{if(API){const r=await fetch("/api/req?a=save",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(payload())});if(!r.ok)throw 0}else await DB.doc("req/"+S.h.no).set(payload())}catch(e){$("dbmsg").innerHTML='<div class="msg">บันทึกเข้าสมุดคุมไม่สำเร็จ</div>'}},1200)}
 const _save=save;save=function(){_save();qsave()};
 function lock(){const has=!!S.h.no;["hStore","hDate"].forEach(i=>$(i).disabled=has);$("issue").hidden=has;$("void").hidden=!has;$("hNo").value=S.h.no||"";$("void").textContent=S.h.st==="void"?"เลขที่นี้ถูกยกเลิกแล้ว":"ยกเลิกเลขที่นี้";$("void").disabled=S.h.st==="void"}
 async function issue(){
  if(API)return issueApi();
- if(!DB){try{DB=await claude.use("db")}catch(e){}}
+ if(!DB){try{DB=await T(claude.use("db"))}catch(e){}}
  if(!DB){noDb();return false}
  const d=S.h.date.split("-"),key=S.h.store+"-"+d[0].slice(2)+d[1],seq=DB.doc("seq/"+key),me=Math.random().toString(36).slice(2);
- $("issue").disabled=true;let ok=false;
+ $("issue").disabled=true;let step="lock",no="";
  try{
-  for(let i=0;i<10&&!ok;i++){ok=(await seq.acquire({holder:me,ttlMs:3000})).acquired;if(!ok)await sleep(300+Math.random()*500)}
-  if(!ok)throw 0;
-  const sn=await seq.get();let n=(sn.exists?Number(sn.data().last):0)+1,no;
-  for(;;){no=S.h.store+d[0].slice(2)+d[1]+String(n).padStart(2,"0");if(!(await DB.doc("req/"+no).get()).exists)break;n++}
+  try{let ok=false;for(let i=0;i<2&&!ok;i++){ok=(await T(seq.acquire({holder:me,ttlMs:3000}),2000)).acquired;if(!ok)await sleep(300+Math.random()*500)}}catch(e){}
+  step="read";const sn=await T(seq.get());let n=(sn.exists?Number(sn.data().last):0)+1,won=false;
+  for(let i=0;i<30&&!won;i++,n++){no=S.h.store+d[0].slice(2)+d[1]+String(n).padStart(2,"0");step="check "+no;
+   if((await T(DB.doc("req/"+no).get())).exists)continue;
+   step="write "+no;const p=payload();p.no=no;p.status="active";p.tok=me;p.created=Date.now();
+   await T(DB.doc("req/"+no).set(p));won=(await T(DB.doc("req/"+no).get())).data().tok===me}
+  if(!won)throw new Error("busy");
+  try{await T(seq.set({last:n-1}),4000)}catch(e){}
   S.h.no=no;S.h.st="active";S.h.created=Date.now();
-  await DB.doc("req/"+no).set(payload());await seq.set({last:n});
-  save();lock();$("dbmsg").innerHTML="";render(true);return true
- }catch(e){S.h.no="";$("dbmsg").innerHTML='<div class="msg">ออกเลขที่ไม่สำเร็จ ลองใหม่อีกครั้ง</div>';return false}
+  try{save();lock();$("dbmsg").innerHTML="";render(true)}catch(e){}
+  return true
+ }catch(e){S.h.no="";$("dbmsg").innerHTML='<div class="msg">ออกเลขที่ไม่สำเร็จ ('+esc(step+" · "+((e&&(e.code||e.message))||e))+') ลองใหม่อีกครั้ง</div>';return false}
  finally{$("issue").disabled=false}}
 $("issue").onclick=issue;
 $("void").onclick=()=>{if(confirm("ยกเลิกเลขที่ "+S.h.no+" ? (เลขจะไม่ถูกใช้ซ้ำ)")){S.h.st="void";save();lock()}};
 $("newdoc").onclick=()=>{if(S.lines.length&&!confirm("เริ่มเอกสารใหม่? (เอกสารเดิมบันทึกอยู่ในสมุดคุมแล้ว)"))return;Object.assign(S.h,{no:"",st:"",pur:"",date:new Date().toISOString().slice(0,10)});S.lines=[];$("hPur").value="";$("hDate").value=S.h.date;save();lock();render()};
-$("print").onclick=async()=>{if(!S.h.no&&DB&&!(await issue()))return;if(!S.lines.length&&!confirm("ยังไม่มีรายการ พิมพ์ฟอร์มเปล่าใช่ไหม?"))return;window.print()};
+$("print").onclick=async()=>{if(!S.h.no&&DB){if(!(await issue())&&!confirm("ออกเลขที่ไม่ได้ พิมพ์โดยไม่มีเลขที่ต่อไหม?"))return}
+ if(typeof claude!=="undefined"){$("dbmsg").innerHTML='<div class="msg">หน้านี้สั่งพิมพ์จากปุ่มไม่ได้ — กดเมนู Export → PDF ของหน้า (มุมบน) แล้วสั่งพิมพ์จากไฟล์ PDF จะได้ทั้งหน้าและหลัง</div>';$("dbmsg").scrollIntoView({block:"center"});return}
+ if(!S.lines.length&&!confirm("ยังไม่มีรายการ พิมพ์ฟอร์มเปล่าใช่ไหม?"))return;window.print()};
 /* tabs + log */
 let LG=[];
 const tab=l=>{$("tEd").classList.toggle("on",!l);$("tLg").classList.toggle("on",l);$("pvc").hidden=l;$("lgc").hidden=!l};
@@ -284,8 +314,8 @@ $("csv").onclick=async()=>{try{const q=v=>'"'+String(v??"").replace(/"/g,'""')+'
  const t="\ufeff"+["วันที่,เลขที่,รายการ,แผนก,ผู้ขอเบิก,ยอดรวม,สถานะ",...LG.map(r=>[r.date,r.no,r.purpose,r.dept,r.requester,r.total,r.status].map(q).join(","))].join("\n");
  if(typeof claude!=="undefined"){const d=await claude.use("downloads");if(d){await d.save({filename:"logbook.csv",data:t});return}}const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([t],{type:"text/csv"}));a.download="logbook.csv";a.click()}catch(e){}};
 (async()=>{try{const r=await fetch("/api/req?a=ping");API=r.ok&&(await r.json()).ok===true}catch(e){}
- if(API){loadLog();setInterval(()=>{if(!document.hidden)loadLog()},20000);return}
- try{DB=await claude.use("db")}catch(e){}
+ if(API){loadLog();setInterval(()=>{if(!document.hidden)loadLog()},20000);try{await shareDown()}catch(e){$("impSt").innerHTML='<span class="tag no">โหลดรายการสินค้าจากระบบกลางไม่ได้</span> '+esc(String(e.message||e))}status();return}
+ try{DB=await T(claude.use("db"))}catch(e){}
  if(!DB){noDb();return}
  const tmr=setTimeout(()=>{$("lgt").innerHTML='<div class="mu">เชื่อมต่อสมุดคุมไม่ได้ในขณะนี้</div>'},10000);
  DB.collection("req").orderBy("no","desc").limit(500).onSnapshot(sn=>{clearTimeout(tmr);LG=sn.docs.map(d=>d.data());drawLog()},()=>{clearTimeout(tmr)})})();

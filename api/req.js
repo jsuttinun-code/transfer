@@ -37,6 +37,13 @@ export default async function handler(req, res) {
       const [vals] = await redis([['MGET', ...ids.map((i) => 'req:' + i)]]);
       return res.json({ docs: vals.filter(Boolean).map((v) => JSON.parse(v)) });
     }
+    if (a === 'imeta') { const [m] = await redis([['GET', 'item:meta']]); return res.json(m ? JSON.parse(m) : {}); }
+    if (a === 'iget') {
+      const v = String(req.query.v || ''), i = Number(req.query.i);
+      if (!/^\d+$/.test(v) || !(i >= 0)) return res.status(400).json({ error: 'bad' });
+      const [d] = await redis([['GET', `item:${v}:${i}`]]);
+      return res.json({ d: d || '' });
+    }
     if (req.method !== 'POST') return res.status(405).json({ error: 'POST only' });
     const b = typeof req.body === 'string' ? JSON.parse(req.body) : req.body || {};
 
@@ -49,6 +56,17 @@ export default async function handler(req, res) {
       const no = base + pad(out[1]);
       await saveDoc({ ...b, no, status: 'active', created: Date.now(), updated: Date.now() });
       return res.json({ no });
+    }
+    if (a === 'iput') {   // อัปโหลดรายการสินค้าเป็นก้อนๆ (ก้อนสุดท้ายจะประกาศเป็นเวอร์ชันใหม่ แล้วลบของเก่า)
+      const v = String(b.v), i = Number(b.i), n = Number(b.n);
+      if (!/^\d+$/.test(v) || !(i >= 0 && i < n && n <= 200) || typeof b.d !== 'string' || b.d.length > 600000) return res.status(400).json({ error: 'bad chunk' });
+      await redis([['SET', `item:${v}:${i}`, b.d]]);
+      if (i === n - 1) {
+        const [old] = await redis([['GET', 'item:meta']]);
+        await redis([['SET', 'item:meta', JSON.stringify({ v: Number(v), n, count: Number(b.count) || 0 })]]);
+        if (old) { const o = JSON.parse(old); if (o.v !== Number(v)) await redis([['DEL', ...Array.from({ length: o.n }, (_, k) => `item:${o.v}:${k}`)]]); }
+      }
+      return res.json({ ok: true });
     }
     if (a === 'save') {
       if (!/^\d{6,12}$/.test(String(b.no))) return res.status(400).json({ error: 'bad no' });
